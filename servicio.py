@@ -7,7 +7,8 @@ el worker lo descarga de una URL firmada del bucket temporal y sube el generado 
   POST /v1/analizar   {pdf_url, plantilla}
                       → huella, extracción y validación (lo que el montador revisa); cada línea
                         lleva "dibujo_png" (PNG en base64 del dibujo de la ventana, o null); "recuadro" =
-                        líneas del recuadro del destinatario tal como vienen (o null)
+                        líneas del recuadro del destinatario tal como vienen (o null); "max_conceptos" =
+                        cuántos conceptos añadidos (de texto corto) caben en el PDF
   POST /v1/generar    {pdf_url, salida_url, plantilla, pct, modo?, montaje?, pct_lineas?, marca?, conservar_fabrica?,
                         conceptos?, iva_pct?, precios_lineas?}
                       → redacción, estampado, verificación de salida y subida del PDF (PUT a salida_url)

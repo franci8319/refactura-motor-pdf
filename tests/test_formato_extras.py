@@ -84,7 +84,9 @@ def test_sin_marca_quita_logo_y_pie_de_fabrica(sample):
 
 @pytest.mark.parametrize("sample", SAMPLES, ids=IDS)
 def test_montaje_sin_linea_va_como_concepto_instalacion(sample):
-    """Este formato no trae instalación: el montaje se añade como primer concepto y suma a la base."""
+    """Sin línea de montaje en el PDF, el montaje se añade como primer concepto y suma a la base."""
+    if motor.tiene_montaje(motor._analisis(sample.read_bytes(), motor.compile_template(PLANTILLA))[0]):
+        pytest.skip("este PDF trae línea de montaje (test_linea_de_montaje_reconocida_por_su_titulo)")
     almacen = Almacen(sample.read_bytes())
     d = generar(cliente(almacen), plantilla=PLANTILLA, pct=38, montaje="4000.00",
                 conceptos=[{"texto": "Portes", "importe": "150"}]).json()

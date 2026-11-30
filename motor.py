@@ -72,6 +72,9 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
                 "ancla_linea": re.compile(a["linea"]),
                 "ancla_pos": re.compile(a["pos"]),
                 "ancla_montaje": re.compile(a["montaje"], re.I),
+                # Opcional: línea sin "Pos." con este título en negrita (encima de su descripción) = la de montaje.
+                # La referencia no cambia (sin negritas): el título solo decide el tipo.
+                "ancla_montaje_titulo": re.compile(a["montaje_titulo"], re.I) if "montaje_titulo" in a else None,
                 "ancla_importe": a["col_importe"],
                 "ancla_total_col": a["col_total"],
                 "totales": re.compile(raw["totales"]),
@@ -157,6 +160,8 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
             raise ValueError("conceptos: totales_fijos y en_tabla no van juntos")
         if con is not None and con.get("filas", "lineas") not in ("lineas", "bandas", "rayas"):
             raise ValueError("conceptos.filas: lineas, bandas o rayas")
+        if con is not None and "siguiente" in con and (con.get("totales_fijos") or con.get("en_tabla")):
+            raise ValueError("conceptos.siguiente: solo con el bloque encima de los totales (caja)")
         if raw.get("fuente", "helvetica") not in FAMILIAS:
             raise ValueError(f"fuente no disponible: {raw.get('fuente')}")
         return T | {
@@ -193,6 +198,11 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
                 "margen_inferior": float(con.get("margen_inferior", 0) if con.get("totales_fijos") or con.get("en_tabla")
                                          else con["margen_inferior"]),
                 "max_lineas": int(con.get("max_lineas", 10)),
+                # Opcional: si el recuadro de totales es lo último de su página y no queda sitio debajo, pasa con
+                # el bloque encima al principio de la página siguiente, bajo su cabecera (regex de la línea que
+                # la abre); lo que hubiera en esa página baja.
+                "siguiente": None if "siguiente" not in con
+                else {"cabecera": re.compile(con["siguiente"]["cabecera"])},
             },
             "precio": re.compile(raw["precio"]),
             # Opcional: los importes reescritos van en normal o en negrita como el original (si no, en negrita).
@@ -772,10 +782,13 @@ def extract_uds(doc: fitz.Document, T: dict) -> Extraccion:
                     ex.errores.append(f"p{page.number + 1}: no se encuentra el recuadro del descuento")
                     continue
             else:
-                ref = " ".join(s.text.strip() for s in spans
-                               if y_prev < s.bbox[1] < fila.bbox[1] and not s.bold
-                               and fila.bbox[0] - 200 < s.bbox[0] < fila.bbox[2] + 100)
-                tipo = "montaje" if T["ancla_montaje"].search(ref) else T["lineas_sin_pos"]
+                encima = [s for s in spans if y_prev < s.bbox[1] < fila.bbox[1]
+                          and fila.bbox[0] - 200 < s.bbox[0] < fila.bbox[2] + 100]
+                ref = " ".join(s.text.strip() for s in encima if not s.bold)
+                titulo = T["ancla_montaje_titulo"]
+                es_montaje = T["ancla_montaje"].search(ref) or (
+                    titulo is not None and any(s.bold and titulo.search(s.text.strip()) for s in encima))
+                tipo = "montaje" if es_montaje else T["lineas_sin_pos"]
                 dibujo = None
             ex.lineas.append(Linea(page.number, tipo, ref or "(sin descripción)", uds,
                                    imp.text.strip(), tot.text.strip(), imp.bbox, tot.bbox,
@@ -1148,20 +1161,100 @@ class BloqueConceptos:
     totales_fijos: bool = False
     # Conceptos como filas de la tabla (plantilla con "en_tabla"): el bloque es la franja de las filas nuevas.
     tabla: TablaConceptos | None = None
+    # Totales pasados a la página siguiente ("siguiente"): página de donde sale el recuadro de totales (se vacía
+    # allí) y cuánto se mueven en vertical los totales hasta su sitio nuevo en `pagina`. Lo de `pagina` que estaba
+    # bajo su cabecera baja `desplazamiento` (franja `mover`).
+    origen: int | None = None
+    dy_caja: float | None = None
+
+    @property
+    def dy_totales(self) -> float:
+        return self.desplazamiento if self.dy_caja is None else self.dy_caja
 
     @property
     def caja_nueva(self) -> fitz.Rect:
-        return self.caja + (0, self.desplazamiento, 0, self.desplazamiento)
+        return self.caja + (0, self.dy_totales, 0, self.dy_totales)
+
+    def pagina_de_totales(self, pagina: int) -> int:
+        """Página donde se escriben los totales que en el original estaban en `pagina`."""
+        return self.pagina if self.origen == pagina else pagina
 
 
 def _parecido(a: fitz.Rect, b: fitz.Rect, tol: float = 3) -> bool:
     return all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
+NO_CABEN = "conceptos: no caben"  # prefijo de los errores por falta de sitio (el aviso se rehace con cuántas caben)
+MARGEN_SIGUIENTE = 8.0  # pt entre la cabecera de la página siguiente y el bloque de conceptos que pasa a ella
+HUECO_TRAS_TOTALES = 12.0  # pt entre el recuadro de totales pasado a la página siguiente y lo que baja
+
+
 def plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concepto]
                    ) -> tuple[BloqueConceptos | None, list[str]]:
     """Comprueba que los conceptos caben y calcula su sitio. Los errores llevan el prefijo "conceptos:":
-    son de lo que pide el montador (demasiadas líneas, texto largo), no del PDF."""
+    son de lo que pide el montador (demasiadas líneas, texto largo), no del PDF. Si no caben, el aviso dice
+    cuántas caben (o que no queda sitio)."""
+    bc, err = _plan_conceptos(pdf, ex, T, conceptos)
+    if any(e.startswith(NO_CABEN) for e in err):
+        k = max_conceptos(pdf, ex, T)
+        if k == 0:
+            err = ["conceptos: en este presupuesto no queda sitio para otros conceptos"]
+        elif k < len(conceptos):
+            lineas = "línea añadida" if k == 1 else "líneas añadidas"
+            err = [f"conceptos: en este presupuesto caben como mucho {k} {lineas}; quita alguna o júntalas"]
+    return bc, err
+
+
+def _caben(pdf: bytes, ex: Extraccion, T: dict, n: int) -> bool:
+    return not _plan_conceptos(pdf, ex, T, [Concepto(f"Concepto {i + 1}", Decimal(100)) for i in range(n)])[1]
+
+
+def max_conceptos(pdf: bytes, ex: Extraccion, T: dict) -> int:
+    """Cuántas líneas añadidas (de texto corto) caben en este PDF; 0 si ninguna. Con textos largos que ocupan dos
+    líneas (formatos con los conceptos en la tabla) pueden caber menos."""
+    C = T["conceptos"]
+    if C is None:
+        return 0
+    bajo, alto = 0, C["max_lineas"]  # caben `bajo` (0 siempre); `alto`, por ver
+    if _caben(pdf, ex, T, alto):
+        return alto
+    while alto - bajo > 1:
+        medio = (bajo + alto) // 2
+        bajo, alto = (medio, alto) if _caben(pdf, ex, T, medio) else (bajo, medio)
+    return bajo
+
+
+def _sitio_en_siguiente(page: fitz.Page, cabecera: re.Pattern, alto: float, margen_inferior: float
+                        ) -> tuple[float, fitz.Rect | None, float] | None:
+    """Sitio para `alto` pt bajo la cabecera de `page` (su primera línea que casa con `cabecera` y las rayas que
+    la subrayan), bajando lo que haya debajo sin pasar del margen inferior: (y donde empieza, franja que baja o
+    None si no hay nada, cuánto baja). None si la página no tiene esa cabecera o no cabe."""
+    cab = next((r for r, t in _lineas_texto(page) if cabecera.search(t)), None)
+    if cab is None:
+        return None
+    w = page.rect.width
+    dibujos = page.get_drawings()
+    fin = max([cab.y1] + [d["rect"].y1 for d in dibujos if d["rect"].height <= 1.5 and d["rect"].width >= w / 2
+                          and cab.y1 - 1 <= d["rect"].y0 <= cab.y1 + 15])
+    limite = page.rect.height - margen_inferior
+    zona = fitz.Rect(0, fin + 0.5, w, limite)
+    cosas = [fitz.Rect(b[:4]) for b in page.get_text("blocks") if b[4].strip()] + \
+        [fitz.Rect(i["bbox"]) for i in page.get_image_info()] + [fitz.Rect(d["rect"]) for d in dibujos]
+    cosas = [c for c in cosas if c.intersects(zona)]
+    y0 = fin + MARGEN_SIGUIENTE
+    if not cosas:
+        return (y0, None, 0.0) if y0 + alto <= limite else None
+    if any(c.y0 < zona.y0 for c in cosas):
+        return None  # algo a caballo de la cabecera: no se puede bajar sin partirlo
+    fondo = max(c.y1 for c in cosas)
+    desplazamiento = y0 + alto + HUECO_TRAS_TOTALES - min(c.y0 for c in cosas)
+    if fondo + desplazamiento > limite:
+        return None
+    return y0, fitz.Rect(0, zona.y0, w, fondo + 1), desplazamiento
+
+
+def _plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concepto]
+                    ) -> tuple[BloqueConceptos | None, list[str]]:
     if not conceptos:
         return None, []
     C = T["conceptos"]
@@ -1177,6 +1270,12 @@ def plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concepto
     size = ancla.size
     paso = size * INTERLINEA_CONCEPTOS
     alto = 2 * PAD_CONCEPTOS + paso * (len(conceptos) + 1)
+
+    def colocar(y0: float) -> tuple[fitz.Rect, float, list[tuple[str, str, float]]]:
+        """El bloque empezando en y0: su recuadro, la línea base del título y las filas."""
+        y_tit = y0 + PAD_CONCEPTOS + size * 1.1
+        return (fitz.Rect(caja.x0, y0, caja.x1, y0 + alto), y_tit,
+                [(c.texto, f"{fmt_eur(c.importe)} €", y_tit + paso * (i + 1)) for i, c in enumerate(conceptos)])
     if C["totales_fijos"]:
         # El recuadro de totales es el que contiene el ancla; el bloque se apoya encima y nada se mueve.
         with fitz.open(stream=pdf, filetype="pdf") as doc:
@@ -1184,16 +1283,14 @@ def plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concepto
         if r is None:
             return None, ["conceptos: no se encuentra el recuadro de totales en el PDF"]
         caja = fitz.Rect(r)
-        bloque = fitz.Rect(caja.x0, caja.y0 - alto, caja.x1, caja.y0)
+        bloque, y_titulo, filas = colocar(caja.y0 - alto)
         desplazamiento = 0.0
     else:
         c0, c1, c2, c3 = C["caja"]
         caja = fitz.Rect(ancla.rect[2] + c0, ancla.rect[1] + c1, ancla.rect[2] + c2, ancla.rect[1] + c3)
-        bloque = fitz.Rect(caja.x0, caja.y0, caja.x1, caja.y0 + alto)
+        bloque, y_titulo, filas = colocar(caja.y0)
         desplazamiento = bloque.height + HUECO_CONCEPTOS
     x_importe = ancla.rect[2] if C["importe_dx"] is None else caja.x1 + C["importe_dx"]
-    y_titulo = bloque.y0 + PAD_CONCEPTOS + size * 1.1
-    filas = [(c.texto, f"{fmt_eur(c.importe)} €", y_titulo + paso * (i + 1)) for i, c in enumerate(conceptos)]
 
     err = []
     for texto, importe, _ in filas:
@@ -1256,12 +1353,25 @@ def plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concepto
             mover = None if ocupado else fitz.Rect(0, caja.y1 + 1, page.rect.width, fondo_contenido + 1)
         else:
             ocupado = caja.y1 + desplazamiento > limite
+        trazo = tuple(recuadro.get("color") or (0, 0, 0))
+        ancho = recuadro.get("width") or 1.0
         if ocupado:
-            return None, [f"conceptos: no caben {len(conceptos)} líneas añadidas en la página de los totales; "
-                          "quita alguna o júntalas"]
-    trazo = recuadro.get("color") or (0, 0, 0)
-    return BloqueConceptos(ancla.pagina, caja, bloque, desplazamiento, size, ancla.color, tuple(trazo),
-                           recuadro.get("width") or 1.0, x_importe, y_titulo, filas, mover), []
+            # Los totales son lo último de su página: pasan, con el bloque encima, al principio de la siguiente
+            # (si no, se leerían después de lo que hubiera debajo de ellos).
+            sitio = None
+            if C["siguiente"] is not None and not cosas and ancla.pagina + 1 < doc.page_count:
+                sitio = _sitio_en_siguiente(doc[ancla.pagina + 1], C["siguiente"]["cabecera"],
+                                            alto + HUECO_CONCEPTOS + caja.height, C["margen_inferior"])
+            if sitio is None:
+                return None, [f"{NO_CABEN} {len(conceptos)} líneas añadidas en la página de los totales; "
+                              "quita alguna o júntalas"]
+            y0, mover, desplazamiento = sitio
+            bloque, y_titulo, filas = colocar(y0)
+            return BloqueConceptos(ancla.pagina + 1, caja, bloque, desplazamiento, size, ancla.color, trazo, ancho,
+                                   x_importe, y_titulo, filas, mover, origen=ancla.pagina,
+                                   dy_caja=bloque.y1 + HUECO_CONCEPTOS - caja.y0), []
+    return BloqueConceptos(ancla.pagina, caja, bloque, desplazamiento, size, ancla.color, trazo, ancho,
+                           x_importe, y_titulo, filas, mover), []
 
 
 def _segmentos(dibujos: list[dict]) -> list[tuple[fitz.Point, fitz.Point, dict]]:
@@ -1685,7 +1795,7 @@ def stamp_conceptos(page: fitz.Page, b: BloqueConceptos) -> None:
     if b.tabla is not None:
         stamp_conceptos_tabla(page, b)
         return
-    if not b.totales_fijos:
+    if not b.totales_fijos and b.origen is None:  # pasados a otra página: el recuadro se vacía en la suya
         page.add_redact_annot(pad(tuple(b.caja), 2), fill=False)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
                               graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
@@ -1995,6 +2105,8 @@ def redact_and_stamp(pdf: bytes, ex: Extraccion, calc: dict, T: dict, marca: Mar
         # barras y subrayados.
         segunda = [pad(l.caja, 2) for l in ex.lineas if l.pagina == n and l.caja is not None] + \
             [fitz.Rect(r) for p, r, trazos in ex.bloques if p == n and trazos]
+        if bc is not None and bc.origen == n:  # el recuadro de totales pasa a la página siguiente: aquí, vacío
+            segunda.append(pad(tuple(bc.caja), 2))
         if segunda:
             for r in segunda:
                 page.add_redact_annot(r, fill=False)
@@ -2014,7 +2126,7 @@ def redact_and_stamp(pdf: bytes, ex: Extraccion, calc: dict, T: dict, marca: Mar
             stamp_condiciones(page, pc)
         if bc is not None and bc.pagina == n:
             stamp_conceptos(page, bc)
-            dy = bc.desplazamiento
+            dy = bc.dy_totales
 
         # Lo que estaba en la franja que ha bajado para hacer sitio a los conceptos se escribe más abajo.
         movida = bc.mover if bc is not None and bc.pagina == n else None
@@ -2043,7 +2155,7 @@ def redact_and_stamp(pdf: bytes, ex: Extraccion, calc: dict, T: dict, marca: Mar
                 stamp_right(page, fmt_eur(valor), st.rect[2], st.origin[1], st.size, st.color,
                             regular=normal(st.negrita), familia=fam)
         valores = {"IVA": calc["iva"], "TOTAL": calc["total"], "Subtotal": calc["subtotal"]}
-        for t in (t for t in ex.totales if t.pagina == n):
+        for t in (t for t in ex.totales if (t.pagina if bc is None else bc.pagina_de_totales(t.pagina)) == n):
             if t.formato is not None:  # total en una línea suelta: el texto entero con los números nuevos
                 pct = fmt_pct(calc["iva_pct"], t.iva_pct) if t.iva_pct is not None else ""
                 stamp_texto(page, t.formato.format(valor=fmt_eur(valores.get(t.label, calc["base"])), pct=pct),
@@ -2408,6 +2520,8 @@ def analizar(pdf: bytes, T: dict) -> Resultado:
              "totales_fabrica": _totales_fabrica(ex) if not errores else None,
              # La plantilla sabe dónde añadir conceptos del montador (instalación, portes…).
              "admite_conceptos": T["conceptos"] is not None,
+             # Cuántas líneas añadidas caben en este PDF (con texto corto): la app no deja escribir más.
+             "max_conceptos": 0 if errores or T["conceptos"] is None else max_conceptos(pdf, ex, T),
              # Texto del recuadro del destinatario (None si la plantilla no lo define o el PDF no lo tiene).
              "recuadro": None if errores else texto_recuadro(pdf, T)}
     return Resultado(datos, dibujos=[] if errores else recortar_dibujos(pdf, ex))
