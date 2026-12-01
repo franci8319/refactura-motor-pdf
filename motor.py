@@ -68,15 +68,28 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
         T = {"modo": modo}
         if modo == "uds":
             a, dib = raw["anclas"], raw["dibujo"]
+            cajas = a.get("cajas")
             T |= {
-                "ancla_linea": re.compile(a["linea"]),
+                # Opcional: cada línea lleva su recuadro de precios, con una fila de títulos (importe por unidad,
+                # unidades, total) y debajo los valores (en lugar de la fila "UDS: n" con los dos importes). Las uds,
+                # en la columna "uds" o en el título del total (grupo "uds"). Ventana = recuadro con un dibujo
+                # encima; su referencia, el texto en negrita junto al dibujo que casa con "pos".
+                "cajas": None if cajas is None else {
+                    "importe": re.compile(cajas["importe"]), "total": re.compile(cajas["total"]),
+                    "uds": re.compile(cajas["uds"]) if "uds" in cajas else None,
+                    "alto": float(cajas.get("alto", 14)),  # pt como mucho entre los títulos y los valores
+                },
+                # Opcional: los totales se reescriben con el texto del original (espacios, "€"), cambiando solo
+                # los números; si no, como "Base Imponible: 1.234,56 €".
+                "totales_original": bool(raw.get("totales_original", False)),
+                "ancla_linea": None if cajas is not None else re.compile(a["linea"]),
                 "ancla_pos": re.compile(a["pos"]),
                 "ancla_montaje": re.compile(a["montaje"], re.I),
                 # Opcional: línea sin "Pos." con este título en negrita (encima de su descripción) = la de montaje.
                 # La referencia no cambia (sin negritas): el título solo decide el tipo.
                 "ancla_montaje_titulo": re.compile(a["montaje_titulo"], re.I) if "montaje_titulo" in a else None,
-                "ancla_importe": a["col_importe"],
-                "ancla_total_col": a["col_total"],
+                "ancla_importe": a.get("col_importe") if cajas is not None else a["col_importe"],
+                "ancla_total_col": a.get("col_total") if cajas is not None else a["col_total"],
                 "totales": re.compile(raw["totales"]),
                 # Opcional: líneas en negativo con este texto = descuento de la fábrica al montador. Se ocultan
                 # al cliente (recuadro entero fuera del PDF) y solo bajan el coste del montador.
@@ -85,6 +98,11 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
                 "dibujo_max_dy": dib["max_dy"],
                 "dibujo_max_x0": dib["max_x0"],
             }
+            if T["cajas"] is not None:
+                if T["cajas"]["uds"] is None and "uds" not in T["cajas"]["total"].groupindex:
+                    raise ValueError("anclas.cajas: uds (título de su columna) o el grupo «uds» en total")
+                if T["descuento"] is not None:
+                    raise ValueError("anclas.cajas: sin descuentos de fábrica")
         else:
             t, tc, tl = raw["tabla"], raw.get("totales_columnas"), raw.get("totales_lineas")
             if (tc is None) == (tl is None):
@@ -162,6 +180,16 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
             raise ValueError("conceptos.filas: lineas, bandas o rayas")
         if con is not None and "siguiente" in con and (con.get("totales_fijos") or con.get("en_tabla")):
             raise ValueError("conceptos.siguiente: solo con el bloque encima de los totales (caja)")
+        if con is not None and con.get("recuadro") is False and (con.get("totales_fijos") or con.get("en_tabla")):
+            raise ValueError("conceptos.recuadro: solo con el bloque encima de los totales (caja)")
+        imagenes_fuera = []
+        for z in red.get("imagenes_fuera", []):
+            if z["pagina"] != "ultima" and not (isinstance(z["pagina"], int) and z["pagina"] >= 1):
+                raise ValueError(f"redaccion.imagenes_fuera: página {z['pagina']!r} (nº desde 1 o \"ultima\")")
+            imagenes_fuera.append((-1 if z["pagina"] == "ultima" else z["pagina"] - 1, tuple(float(v) for v in z["rect"])))
+        saludo = ((marca or {}).get("recuadro") or {}).get("saludo")
+        if saludo is not None and "nombre" not in re.compile(saludo).groupindex:
+            raise ValueError("marca.recuadro.saludo: necesita el grupo «nombre»")
         if raw.get("fuente", "helvetica") not in FAMILIAS:
             raise ValueError(f"fuente no disponible: {raw.get('fuente')}")
         return T | {
@@ -198,6 +226,11 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
                 "margen_inferior": float(con.get("margen_inferior", 0) if con.get("totales_fijos") or con.get("en_tabla")
                                          else con["margen_inferior"]),
                 "max_lineas": int(con.get("max_lineas", 10)),
+                # false: los totales van sueltos, sin recuadro dibujado; la caja es solo la zona que ocupan (baja
+                # igual) y no se le dibuja borde. Solo con "caja".
+                "recuadro": bool(con.get("recuadro", True)),
+                # Opcional: tamaño de letra del bloque (si no, el del total del ancla).
+                "tam": None if "tam" not in con else float(con["tam"]),
                 # Opcional: si el recuadro de totales es lo último de su página y no queda sitio debajo, pasa con
                 # el bloque encima al principio de la página siguiente, bajo su cabecera (regex de la línea que
                 # la abre); lo que hubiera en esa página baja.
@@ -216,6 +249,10 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
             "lineas_fuera": list(red.get("lineas_fuera", [])),
             # Zonas con datos de fábrica en todas las páginas (p. ej. su pie): se vacían enteras.
             "zonas_fabrica_todas": [tuple(r) for r in red.get("zonas_fabrica_todas", [])],
+            # Opcional: imágenes que se quitan siempre, también conservando el logo de fábrica (un sello entre
+            # fábrica y montador): las que caben enteras en el rect de esa página (índice desde 0; -1 = la
+            # última). Solo la imagen: el texto de alrededor no se toca. Si el PDF no la trae, nada.
+            "imagenes_fuera": imagenes_fuera,
             # Opcional: bloques que se quitan siempre (también conservando el logo de fábrica): el envío o la cuenta
             # bancaria entre fábrica y montador. Zona relativa al ancla (regex sobre cada línea de texto, como el
             # recuadro); "hasta": regex de una línea que la corta por abajo; "trazos": también sus líneas
@@ -246,6 +283,9 @@ def compile_template(raw: dict, nombre: str = "plantilla") -> dict:
                     "ancla": re.compile(marca["recuadro"]["ancla"]),
                     "zona": tuple(marca["recuadro"]["zona"]),  # dx0, dy0, dx1, dy1 desde la esquina del ancla
                     "sangria": float(marca["recuadro"].get("sangria", 0)),  # pt desde el borde izquierdo
+                    # Opcional: línea de saludo con el destinatario (grupo "nombre"): si el montador cambia el
+                    # recuadro, el nombre pasa a ser la primera línea del texto nuevo.
+                    "saludo": re.compile(marca["recuadro"]["saludo"]) if "saludo" in marca["recuadro"] else None,
                 },
             },
         }
@@ -442,7 +482,10 @@ def check_huella(doc: fitz.Document, T: dict) -> list[str]:
 
 
 def extract(doc: fitz.Document, T: dict) -> Extraccion:
-    ex = extract_tabla(doc, T) if T["modo"] == "tabla" else extract_uds(doc, T)
+    if T["modo"] == "tabla":
+        ex = extract_tabla(doc, T)
+    else:
+        ex = extract_cajas(doc, T) if T["cajas"] is not None else extract_uds(doc, T)
     _bloques_fuera(doc, T, ex)
     return ex
 
@@ -629,11 +672,13 @@ def _celda(spans: list[Span], x0: float, x1: float, y_top: float, alto: float, y
     return out
 
 
-def _formato(texto: str, m: re.Match) -> str:
-    """El texto de un total con "{valor}" y "{pct}" en el sitio de sus números (para reescribirlo igual)."""
+def _formato(texto: str, m: re.Match, grupos: dict[str, str] | None = None) -> str:
+    """El texto de un total con "{valor}" y "{pct}" en el sitio de sus números (para reescribirlo igual).
+    grupos: grupo de la regex → nombre en el formato (por defecto, valor y pct)."""
+    grupos = grupos or {"valor": "valor", "pct": "pct"}
     out, i = [], 0
-    for g in sorted((g for g in ("valor", "pct") if m.groupdict().get(g) is not None), key=m.start):
-        out += [texto[i:m.start(g)].replace("{", "{{").replace("}", "}}"), "{" + g + "}"]
+    for g in sorted((g for g in grupos if m.groupdict().get(g) is not None), key=m.start):
+        out += [texto[i:m.start(g)].replace("{", "{{").replace("}", "}}"), "{" + grupos[g] + "}"]
         i = m.end(g)
     out.append(texto[i:].replace("{", "{{").replace("}", "}}"))
     return "".join(out)
@@ -804,13 +849,123 @@ def extract_uds(doc: fitz.Document, T: dict) -> Extraccion:
             ultima = pos_libres[-1]
             dib = next((d for d in dibujos if 0 <= d[1] - ultima.bbox[3] <= T["dibujo_max_dy"]), None)
             arrastre = (ultima, page.number, dib)
+        _totales_sueltos(page.number, spans, T, ex)
+    return ex
 
-        for s in spans:
-            m = T["totales"].match(s.text.strip())
-            if m:
-                label = "IVA" if m["iva"] else m["label"]
-                ex.totales.append(Total(page.number, label, m["valor"], m["iva"],
-                                        s.bbox, s.origin, s.size, s.color, negrita=s.bold))
+
+def _totales_sueltos(pagina: int, spans: list[Span], T: dict, ex: Extraccion) -> None:
+    """Totales en líneas sueltas ("Base Imponible: 1.234,56 €"): uno por texto que case con la regex."""
+    for s in spans:
+        texto = s.text.strip()
+        m = T["totales"].match(texto)
+        if m:
+            label = "IVA" if m["iva"] else m["label"]
+            formato = _formato(texto, m, {"valor": "valor", "iva": "pct"}) if T["totales_original"] else None
+            ex.totales.append(Total(pagina, label, m["valor"], m["iva"], s.bbox, s.origin, s.size, s.color,
+                                    negrita=s.bold, formato=formato))
+
+
+def _texto_por_filas(spans: list[Span]) -> str:
+    """Texto de unos spans en orden de lectura: por filas (misma altura) y, en cada una, de izquierda a derecha."""
+    filas: list[list[Span]] = []
+    for s in sorted(spans, key=lambda s: s.bbox[1]):
+        if filas and _misma_fila(filas[-1][0], s):
+            filas[-1].append(s)
+        else:
+            filas.append([s])
+    return " ".join(" ".join(s.text.strip() for s in sorted(f, key=lambda s: s.bbox[0])) for f in filas)
+
+
+def _pos_junto_al_dibujo(img: fitz.Rect, spans: list[Span], T: dict) -> Span | None:
+    """Referencia de una ventana: el primer texto en negrita pegado a la derecha del dibujo y a su altura."""
+    return min((s for s in spans if s.bold and img.x1 - 2 <= s.bbox[0] <= img.x1 + 15
+                and img.y0 - 2 <= s.bbox[1] <= img.y1 and T["ancla_pos"].match(s.text.strip())),
+               key=lambda s: (s.bbox[1], s.bbox[0]), default=None)
+
+
+def extract_cajas(doc: fitz.Document, T: dict) -> Extraccion:
+    """Un recuadro de precios por línea: fila de títulos (importe por unidad, unidades, total) y debajo los valores.
+    Ventana = recuadro con un dibujo encima (entre el recuadro anterior y este); su referencia, el texto en negrita
+    junto al dibujo. Si no, línea sin "Pos.": su referencia, el texto a la izquierda del recuadro o, si no hay,
+    el de encima. Una ventana al final de una página con el recuadro en la siguiente es una sola línea."""
+    C = T["cajas"]
+    ex = Extraccion()
+    arrastre: tuple[str, int, tuple] | None = None  # (referencia, página, dibujo)
+    for page in doc:
+        n = page.number
+        spans = page_spans(page)
+        dibujos = [fitz.Rect(i["bbox"]) for i in page.get_image_info() if i["bbox"][0] <= T["dibujo_max_x0"]]
+        titulos = sorted((s for s in spans if C["importe"].match(s.text.strip())), key=lambda s: s.bbox[1])
+        pendiente, arrastre = arrastre, None
+        y_prev = 0.0
+
+        def bajo(titulo: Span) -> list[Span]:
+            """Lo que hay justo debajo del título, centrado en su columna."""
+            return [s for s in spans if 0 <= s.bbox[1] - titulo.bbox[3] <= C["alto"]
+                    and titulo.bbox[0] - 15 <= (s.bbox[0] + s.bbox[2]) / 2 <= titulo.bbox[2] + 15]
+        for k, tit in enumerate(titulos):
+            fila = sorted((s for s in spans if _misma_fila(s, tit) and s.bbox[0] > tit.bbox[2]), key=lambda s: s.bbox[0])
+            tit_total = next((s for s in fila if C["total"].match(s.text.strip())), None)
+            if tit_total is None:
+                ex.errores.append(f"p{n + 1}: recuadro de precios sin columna de total")
+                continue
+            imp = [s for s in bajo(tit) if T["precio"].match(s.text)]
+            tot = [s for s in bajo(tit_total) if T["precio"].match(s.text)]
+            if len(imp) != 1 or len(tot) != 1:
+                ex.errores.append(f"p{n + 1}: recuadro de precios con {len(imp)}/{len(tot)} importes (se esperaba 1/1)")
+                continue
+            imp, tot = imp[0], tot[0]
+            uds_titulo = C["total"].match(tit_total.text.strip()).groupdict().get("uds")
+            if uds_titulo is None:
+                tit_uds = next((s for s in fila if C["uds"] is not None and C["uds"].match(s.text.strip())), None)
+                valores = [s for s in bajo(tit_uds) if UDS.match(s.text)] if tit_uds is not None else []
+                if len(valores) != 1:
+                    ex.errores.append(f"p{n + 1}: recuadro de precios sin unidades")
+                    continue
+                uds_titulo = valores[0].text
+            y_lim = titulos[k + 1].bbox[1] if k + 1 < len(titulos) else page.rect.height
+            # Texto a la izquierda del recuadro (entero a la izquierda: un importe ancho no cuenta), desde su fila.
+            izquierda = _celda([s for s in spans if s.bbox[2] <= tit.bbox[0] - 2], 0, tit.bbox[0], tit.bbox[1],
+                               tit.bbox[3] - tit.bbox[1], y_lim)
+
+            # El dibujo más cercano por encima (sin pasar del recuadro anterior) con su referencia al lado.
+            dibujo = pos = pagina_dibujo = None
+            for img in sorted((d for d in dibujos if d.y0 >= y_prev - 1 and d.y1 <= tit.bbox[1] + 1), key=lambda d: -d.y1):
+                if (pos := _pos_junto_al_dibujo(img, spans, T)) is not None:
+                    dibujo = img
+                    break
+            if dibujo is not None:
+                tipo, ref = "ventana", T["ancla_pos"].match(pos.text.strip()).group(1)
+                dibujo = tuple(round(v, 1) for v in dibujo)
+            elif pendiente is not None and k == 0:  # primer recuadro de la página: la ventana de la anterior
+                (ref, pagina_dibujo, dibujo), pendiente = pendiente, None
+                tipo = "ventana"
+            else:
+                encima = [] if izquierda else [s for s in spans if y_prev <= s.bbox[1] < tit.bbox[1]]
+                ref = _texto_por_filas(izquierda or [s for s in encima if not s.bold])
+                titulo = T["ancla_montaje_titulo"]
+                es_montaje = T["ancla_montaje"].search(ref) or (titulo is not None and any(
+                    s.bold and titulo.search(s.text.strip()) for s in izquierda or encima))
+                tipo = "montaje" if es_montaje else T["lineas_sin_pos"]
+            if tipo == "ventana":
+                ex.n_dibujos += 1
+            m_imp, m_tot = T["precio"].match(imp.text), T["precio"].match(tot.text)
+            ex.lineas.append(Linea(n, tipo, ref or "(sin descripción)", int(uds_titulo), m_imp.group(1), m_tot.group(1),
+                                   imp.bbox, tot.bbox, imp.origin, tot.origin, imp.size, imp.color, dibujo,
+                                   pagina_dibujo=pagina_dibujo, negrita_importe=imp.bold, negrita_total=tot.bold,
+                                   sufijo_importe=imp.text[m_imp.end(1):].strip(),
+                                   sufijo_total=tot.text[m_tot.end(1):].strip()))
+            y_prev = max([imp.bbox[3], tot.bbox[3]] + [s.bbox[3] for s in izquierda])
+        if pendiente is not None:
+            ex.errores.append(f"p{n}: la ventana {pendiente[0]} no tiene recuadro de precios")
+        # Una ventana (dibujo con su referencia) debajo del último recuadro sigue en la página siguiente.
+        for img in sorted((d for d in dibujos if d.y0 >= y_prev - 1), key=lambda d: -d.y1):
+            if (pos := _pos_junto_al_dibujo(img, spans, T)) is not None:
+                arrastre = (T["ancla_pos"].match(pos.text.strip()).group(1), n, tuple(round(v, 1) for v in img))
+                break
+        _totales_sueltos(n, spans, T, ex)
+    if arrastre is not None:
+        ex.errores.append(f"p{arrastre[1] + 1}: la ventana {arrastre[0]} no tiene recuadro de precios")
     return ex
 
 
@@ -1021,6 +1176,37 @@ def texto_recuadro(pdf: bytes, T: dict) -> list[str] | None:
     return None
 
 
+@dataclass
+class Saludo:
+    """Línea de saludo al destinatario ("Estimado Cliente, S.L.:"), con el nombre en el grupo "nombre"."""
+    rect: fitz.Rect
+    texto: str
+    m: re.Match
+    origin: tuple
+    size: float
+    color: int
+    negrita: bool
+
+    def con(self, nombre: str) -> str:
+        return self.texto[:self.m.start("nombre")] + nombre + self.texto[self.m.end("nombre"):]
+
+
+def linea_saludo(page: fitz.Page, T: dict) -> Saludo | None:
+    """El saludo de la página (marca.recuadro.saludo), o None si la plantilla no lo define o la página no lo trae."""
+    R = (T["marca"] or {}).get("recuadro")
+    if R is None or R["saludo"] is None:
+        return None
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            spans = [s for s in l["spans"] if s["text"].strip()]
+            texto = "".join(s["text"] for s in l["spans"]).strip()
+            if spans and (m := R["saludo"].search(texto)):
+                s = spans[0]
+                return Saludo(fitz.Rect(l["bbox"]), texto, m, tuple(s["origin"]), s["size"], s["color"],
+                              "Bold" in s["font"])
+    return None
+
+
 def zonas_recuadro(pdf: bytes, T: dict) -> dict[int, fitz.Rect]:
     with fitz.open(stream=pdf, filetype="pdf") as doc:
         return {p.number: z for p in doc if (z := zona_recuadro(p, T)) is not None}
@@ -1166,6 +1352,8 @@ class BloqueConceptos:
     # bajo su cabecera baja `desplazamiento` (franja `mover`).
     origen: int | None = None
     dy_caja: float | None = None
+    # False: los totales iban sueltos (sin recuadro dibujado): al bajar no se les dibuja uno.
+    recuadro_totales: bool = True
 
     @property
     def dy_totales(self) -> float:
@@ -1224,7 +1412,34 @@ def max_conceptos(pdf: bytes, ex: Extraccion, T: dict) -> int:
     return bajo
 
 
-def _sitio_en_siguiente(page: fitz.Page, cabecera: re.Pattern, alto: float, margen_inferior: float
+def _en_blanco(doc: fitz.Document, xref: int) -> bool:
+    """¿Imagen toda blanca (un hueco vacío, p. ej. para un logo)? No se ve: no ocupa sitio."""
+    if xref <= 0:
+        return False
+    try:
+        pix = fitz.Pixmap(doc, xref)
+        if pix.colorspace is None or pix.colorspace.n != 3:
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+    except (RuntimeError, ValueError):
+        return False
+    return pix.is_unicolor and all(v == 255 for v in pix.pixel(0, 0)[:3])
+
+
+def _imagenes_fuera_de(page: fitz.Page, T: dict) -> list[fitz.Rect]:
+    """Imágenes de la página que se quitan siempre (redaccion.imagenes_fuera): las que caben enteras en su zona."""
+    total = page.parent.page_count
+    zonas = [pad(r, 1) for p, r in T["imagenes_fuera"] if (p if p >= 0 else total + p) == page.number]
+    return [fitz.Rect(i["bbox"]) for i in page.get_image_info() if any(z.contains(fitz.Rect(i["bbox"])) for z in zonas)]
+
+
+def _imagenes_que_ocupan(page: fitz.Page, T: dict) -> list[fitz.Rect]:
+    """Imágenes que se ven en el PDF generado: sin las que se quitan siempre ni las blancas."""
+    fuera = _imagenes_fuera_de(page, T)
+    return [fitz.Rect(i["bbox"]) for i in page.get_image_info(xrefs=True)
+            if fitz.Rect(i["bbox"]) not in fuera and not _en_blanco(page.parent, i["xref"])]
+
+
+def _sitio_en_siguiente(page: fitz.Page, cabecera: re.Pattern, alto: float, margen_inferior: float, T: dict
                         ) -> tuple[float, fitz.Rect | None, float] | None:
     """Sitio para `alto` pt bajo la cabecera de `page` (su primera línea que casa con `cabecera` y las rayas que
     la subrayan), bajando lo que haya debajo sin pasar del margen inferior: (y donde empieza, franja que baja o
@@ -1239,7 +1454,7 @@ def _sitio_en_siguiente(page: fitz.Page, cabecera: re.Pattern, alto: float, marg
     limite = page.rect.height - margen_inferior
     zona = fitz.Rect(0, fin + 0.5, w, limite)
     cosas = [fitz.Rect(b[:4]) for b in page.get_text("blocks") if b[4].strip()] + \
-        [fitz.Rect(i["bbox"]) for i in page.get_image_info()] + [fitz.Rect(d["rect"]) for d in dibujos]
+        _imagenes_que_ocupan(page, T) + [fitz.Rect(d["rect"]) for d in dibujos]
     cosas = [c for c in cosas if c.intersects(zona)]
     y0 = fin + MARGEN_SIGUIENTE
     if not cosas:
@@ -1267,7 +1482,7 @@ def _plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concept
     ancla = get_total(ex, C["ancla"])
     if ancla is None or any(t.pagina != ancla.pagina for t in ex.totales):
         return None, ["conceptos: los totales no están juntos en una página"]
-    size = ancla.size
+    size = C["tam"] or ancla.size
     paso = size * INTERLINEA_CONCEPTOS
     alto = 2 * PAD_CONCEPTOS + paso * (len(conceptos) + 1)
 
@@ -1308,8 +1523,9 @@ def _plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concept
     with fitz.open(stream=pdf, filetype="pdf") as doc:
         page = doc[ancla.pagina]
         dibujos = page.get_drawings()
-        recuadro = next((d for d in dibujos if _parecido(d["rect"], caja)), None)
-        if recuadro is None:
+        # Sin recuadro de totales (totales sueltos), la caja es solo la zona que ocupan.
+        recuadro = next((d for d in dibujos if _parecido(d["rect"], caja)), None) if C["recuadro"] else None
+        if recuadro is None and C["recuadro"]:
             return None, ["conceptos: no se encuentra el recuadro de totales en el PDF"]
         if C["totales_fijos"]:
             # El hueco tiene que estar libre: ni texto, ni imágenes, ni trazos (las líneas tienen alto 0: se
@@ -1340,7 +1556,7 @@ def _plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concept
         # Lo que hay bajo el recuadro de totales hasta el límite inferior (el pie queda fuera).
         debajo = fitz.Rect(0, caja.y1 + 1, page.rect.width, limite)
         cosas = [fitz.Rect(b[:4]) for b in page.get_text("blocks") if b[4].strip()] + \
-            [fitz.Rect(i["bbox"]) for i in page.get_image_info()] + \
+            _imagenes_que_ocupan(page, T) + \
             [fitz.Rect(d["rect"]) for d in dibujos if d is not recuadro]
         cosas = [c for c in cosas if c.intersects(debajo)]
         mover = None
@@ -1353,15 +1569,15 @@ def _plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concept
             mover = None if ocupado else fitz.Rect(0, caja.y1 + 1, page.rect.width, fondo_contenido + 1)
         else:
             ocupado = caja.y1 + desplazamiento > limite
-        trazo = tuple(recuadro.get("color") or (0, 0, 0))
-        ancho = recuadro.get("width") or 1.0
+        trazo = tuple((recuadro or {}).get("color") or (0, 0, 0))
+        ancho = (recuadro or {}).get("width") or 1.0
         if ocupado:
             # Los totales son lo último de su página: pasan, con el bloque encima, al principio de la siguiente
             # (si no, se leerían después de lo que hubiera debajo de ellos).
             sitio = None
             if C["siguiente"] is not None and not cosas and ancla.pagina + 1 < doc.page_count:
                 sitio = _sitio_en_siguiente(doc[ancla.pagina + 1], C["siguiente"]["cabecera"],
-                                            alto + HUECO_CONCEPTOS + caja.height, C["margen_inferior"])
+                                            alto + HUECO_CONCEPTOS + caja.height, C["margen_inferior"], T)
             if sitio is None:
                 return None, [f"{NO_CABEN} {len(conceptos)} líneas añadidas en la página de los totales; "
                               "quita alguna o júntalas"]
@@ -1369,9 +1585,10 @@ def _plan_conceptos(pdf: bytes, ex: Extraccion, T: dict, conceptos: list[Concept
             bloque, y_titulo, filas = colocar(y0)
             return BloqueConceptos(ancla.pagina + 1, caja, bloque, desplazamiento, size, ancla.color, trazo, ancho,
                                    x_importe, y_titulo, filas, mover, origen=ancla.pagina,
-                                   dy_caja=bloque.y1 + HUECO_CONCEPTOS - caja.y0), []
+                                   dy_caja=bloque.y1 + HUECO_CONCEPTOS - caja.y0,
+                                   recuadro_totales=C["recuadro"]), []
     return BloqueConceptos(ancla.pagina, caja, bloque, desplazamiento, size, ancla.color, trazo, ancho,
-                           x_importe, y_titulo, filas, mover), []
+                           x_importe, y_titulo, filas, mover, recuadro_totales=C["recuadro"]), []
 
 
 def _segmentos(dibujos: list[dict]) -> list[tuple[fitz.Point, fitz.Point, dict]]:
@@ -1802,7 +2019,7 @@ def stamp_conceptos(page: fitz.Page, b: BloqueConceptos) -> None:
                               text=fitz.PDF_REDACT_TEXT_REMOVE)
         page.insert_font(fontname=FONT_NAME, fontbuffer=FONT.buffer)
         page.insert_font(fontname=FONT_REG_NAME, fontbuffer=FONT_REG.buffer)
-    for r in (b.bloque,) if b.totales_fijos else (b.bloque, b.caja_nueva):
+    for r in (b.bloque,) if b.totales_fijos or not b.recuadro_totales else (b.bloque, b.caja_nueva):
         page.draw_rect(r, color=b.trazo, width=b.ancho_trazo)
     rgb = tuple(((b.color >> s) & 0xFF) / 255 for s in (16, 8, 0))
     page.insert_text((b.caja.x0 + SANGRIA, b.y_titulo), TITULO_CONCEPTOS, fontname=FONT_NAME,
@@ -2059,10 +2276,20 @@ def redact_and_stamp(pdf: bytes, ex: Extraccion, calc: dict, T: dict, marca: Mar
         return T["grosor_original"] and not negrita
     for page in doc:
         n = page.number
+        # Imágenes que se quitan siempre (también conservando la fábrica): solo la imagen, el texto se queda.
+        if fuera := _imagenes_fuera_de(page, T):
+            for r in fuera:
+                page.add_redact_annot(r, fill=False)
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                                  text=fitz.PDF_REDACT_TEXT_NONE)
         for z in zonas_marca(marca, T, n):
             page.add_redact_annot(fitz.Rect(z), fill=False)
         if n in recuadros:  # su contenido (datos del montador); el borde del recuadro se conserva
             page.add_redact_annot(recuadros[n], fill=False)
+        # El saludo al destinatario sigue al recuadro: se reescribe con la primera línea del texto nuevo.
+        saludo = linea_saludo(page, T) if marca is not None and marca.recuadro and n in recuadros else None
+        if saludo is not None:
+            page.add_redact_annot(pad(tuple(saludo.rect)), fill=False)
         if pc is not None and pc.pagina == n:
             page.add_redact_annot(pc.zona | (pc.borrar or pc.zona), fill=False)
         # Precios y totales: redacción sin relleno para conservar el fondo de las filas.
@@ -2196,6 +2423,9 @@ def redact_and_stamp(pdf: bytes, ex: Extraccion, calc: dict, T: dict, marca: Mar
             if marca.recuadro and n in recuadros:
                 stamp_bloque(page, marca.recuadro, zona_texto_recuadro(recuadros[n], T), TAM_RECUADRO,
                              derecha=False, primera_negrita=True)
+            if saludo is not None:
+                stamp_texto(page, saludo.con(marca.recuadro[0].strip()), tuple(saludo.rect), saludo.origin[1],
+                            saludo.size, saludo.color, izquierda=True, regular=not saludo.negrita, familia=fam)
 
     # Limpieza de todo lo que no sea contenido visible.
     doc.set_metadata({})
@@ -2403,6 +2633,18 @@ def verify(src_ex: Extraccion, calc: dict, pdf: bytes, T: dict, marca: Marca | N
         esperado = _normal(" ".join(l for l in pc.lineas if l))
         if _normal(doc[pc.pagina].get_text(clip=pc.zona)) != esperado:
             err.append("condiciones del montador no estampadas o con restos del texto original")
+    for page in doc:
+        if _imagenes_fuera_de(page, T):
+            err.append(f"p{page.number + 1}: queda una imagen de las que se quitan siempre")
+    R = T["marca"]["recuadro"] if T["marca"] else None
+    if marca is not None and marca.recuadro and R is not None and R["saludo"] is not None \
+            and texto_original is not None:
+        # Tantos saludos como en el original, todos al destinatario nuevo (la primera línea del recuadro).
+        antes = [l for l in texto_original.splitlines() if R["saludo"].search(l.strip())]
+        despues = [t for p in doc for _, t in _lineas_texto(p) if R["saludo"].search(t)]
+        if len(despues) != len(antes) or any(R["saludo"].search(t)["nombre"] != marca.recuadro[0].strip()
+                                             for t in despues):
+            err.append("el saludo no nombra al destinatario del recuadro")
 
     out_ex = extract(doc, T)
     if bc is not None and bc.tabla is not None:
